@@ -199,15 +199,50 @@ describe("Host IMDSv2 server", () => {
     const snap = (await snapRes.json()) as { machineId: string };
     assert.equal(snap.machineId, "mch_a");
 
-    // Prometheus metrics include IMDS counters and guest gauges.
+    // Guest VM callers must be blocked from scraping host-wide /metrics (multi-tenant isolation).
+    const vmMetricsRes = await fetch(`${baseUrl}/metrics`, {
+      headers: { "x-virtax-test-caller-ip": "10.64.0.10" },
+    });
+    assert.equal(vmMetricsRes.status, 403);
+
+    // Identity document and signature fetched at different timestamps still verify together.
+    const docRes = await fetch(`${baseUrl}/latest/meta-data/identity/document`, {
+      headers: {
+        "x-aws-ec2-metadata-token": token,
+        "x-virtax-test-caller-ip": "10.64.0.10",
+      },
+    });
+    assert.equal(docRes.status, 200);
+    const doc = (await docRes.json()) as Parameters<typeof host.authority.verifyIdentityDocument>[0];
+
+    nowMs += 5_000;
+    const sigRes = await fetch(`${baseUrl}/latest/meta-data/identity/signature`, {
+      headers: {
+        "x-aws-ec2-metadata-token": token,
+        "x-virtax-test-caller-ip": "10.64.0.10",
+      },
+    });
+    assert.equal(sigRes.status, 200);
+    const sig = await sigRes.text();
+    assert.equal(host.authority.verifyIdentityDocument(doc, sig), true);
+
+    // Host-local Prometheus scrape succeeds with IMDS counters and guest gauges.
     const metricsRes = await fetch(`${baseUrl}/metrics`);
     assert.equal(metricsRes.status, 200);
     const metricsText = await metricsRes.text();
     assert.match(metricsText, /virtax_pulse_imds_tokens_issued_total 1/);
     assert.match(metricsText, /virtax_guest_memory_used_bytes\{machine_id="mch_a"/);
 
-    // Advance past TTL: token must expire.
-    nowMs += 31_000;
+    // Stale tracked VM whose IP is no longer mapped gets pruned cleanly on scrape.
+    ipMap.delete("10.64.0.10");
+    const prunedMetricsRes = await fetch(`${baseUrl}/metrics`);
+    assert.equal(prunedMetricsRes.status, 200);
+    const prunedText = await prunedMetricsRes.text();
+    assert.doesNotMatch(prunedText, /virtax_guest_memory_used_bytes\{machine_id="mch_a"/);
+    ipMap.set("10.64.0.10", vmA);
+
+    // Advance past remaining TTL: token must expire.
+    nowMs += 26_000;
     const expiredRes = await fetch(`${baseUrl}/latest/meta-data/instance-id`, {
       headers: {
         "x-aws-ec2-metadata-token": token,

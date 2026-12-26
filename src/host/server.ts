@@ -20,6 +20,7 @@ import {
 
 export interface HostServerOptions {
   readonly tokenSecret?: string;
+  readonly metricsToken?: string;
   readonly guestServiceName?: string;
   readonly allowTestCallerIpHeader?: boolean;
   readonly now?: () => number;
@@ -119,6 +120,10 @@ export function createHostHttpServer(
       : {};
   const secretFromConfig =
     typeof configObj.tokenSecret === "string" ? configObj.tokenSecret : undefined;
+  const metricsTokenFromConfig =
+    typeof configObj.metricsToken === "string" ? configObj.metricsToken : undefined;
+  const metricsToken =
+    options.metricsToken ?? process.env.PULSE_METRICS_TOKEN ?? metricsTokenFromConfig;
   const authority = new ImdsTokenAuthority({
     secret: options.tokenSecret ?? process.env.PULSE_TOKEN_SECRET ?? secretFromConfig,
     now,
@@ -168,12 +173,38 @@ export function createHostHttpServer(
       }
 
       if (method === "GET" && pathname === "/metrics") {
+        const callerIp = resolveCallerIp(req);
+        const callerVm = await runtime.whoIs(callerIp);
+        if (callerVm) {
+          counters.authFailuresTotal += 1;
+          sendText(
+            res,
+            403,
+            "metrics endpoint is restricted to host-local scrapers\n",
+          );
+          return;
+        }
+        if (metricsToken) {
+          const auth = headerString(req, "authorization");
+          if (auth !== `Bearer ${metricsToken}`) {
+            counters.authFailuresTotal += 1;
+            sendText(res, 401, "unauthorized: invalid metrics bearer token\n");
+            return;
+          }
+        }
         const externalMachines = options.trackedMachines?.() ?? [];
         for (const m of externalMachines) {
           trackMachine(m);
         }
         const guests: GuestMetricSample[] = [];
-        for (const tracked of seenCallers.values()) {
+        for (const [trackedId, tracked] of [...seenCallers.entries()]) {
+          if (tracked.ip) {
+            const current = await runtime.whoIs(tracked.ip);
+            if (!current || current.id !== tracked.machineId) {
+              seenCallers.delete(trackedId);
+              continue;
+            }
+          }
           try {
             const bytes = await runtime
               .service(tracked.machineId as Machine["id"], guestServiceName)
@@ -315,17 +346,25 @@ export function createHostHttpServer(
           return;
         }
         if (subPath === "identity/document") {
+          const issuedAtIso = new Date(
+            (verified.payload?.iat ?? Math.floor(now() / 1000)) * 1000,
+          ).toISOString();
           const { document } = authority.buildIdentityDocument(
             machine,
             callerIp,
+            issuedAtIso,
           );
           sendJson(res, 200, document);
           return;
         }
         if (subPath === "identity/signature") {
+          const issuedAtIso = new Date(
+            (verified.payload?.iat ?? Math.floor(now() / 1000)) * 1000,
+          ).toISOString();
           const { signature } = authority.buildIdentityDocument(
             machine,
             callerIp,
+            issuedAtIso,
           );
           sendText(res, 200, signature);
           return;

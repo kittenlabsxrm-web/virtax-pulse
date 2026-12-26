@@ -2,10 +2,13 @@ import type {
   Arrival,
   Client,
   Device,
+  DiskId,
   Machine,
+  MachineId,
   NetState,
   Network,
   OciMachine,
+  Phase,
   Point,
   Ref,
 } from "virtax";
@@ -30,7 +33,13 @@ export interface ForkBranchResult {
   readonly bootNonce: string | null;
   readonly forkGeneration: number | null;
   readonly afterForkHook: HookAuditEntry | null;
+  readonly hookError: string | null;
 }
+
+export type NonceVerificationStatus =
+  | "verified"
+  | "failed"
+  | "skipped-no-guest-service";
 
 export interface FanoutForkOptions {
   readonly count: number;
@@ -52,6 +61,33 @@ export interface FanoutForkReport {
   readonly p99ReadyMs: number;
   readonly totalMs: number;
   readonly allNoncesDistinct: boolean;
+  readonly nonceVerification: NonceVerificationStatus;
+}
+
+export class ForkPartialFailureError extends Error {
+  readonly branchErrors: readonly string[];
+  readonly cleanedMachines: readonly MachineId[];
+  readonly cleanedDisks: readonly DiskId[];
+  readonly leftoverMachines: readonly MachineId[];
+  readonly leftoverDisks: readonly DiskId[];
+
+  constructor(details: {
+    branchErrors: readonly string[];
+    cleanedMachines: readonly MachineId[];
+    cleanedDisks: readonly DiskId[];
+    leftoverMachines: readonly MachineId[];
+    leftoverDisks: readonly DiskId[];
+  }) {
+    super(
+      `fanoutFork failed (${details.branchErrors.length} branch error(s)): ${details.branchErrors.join("; ")} | cleaned machines=${details.cleanedMachines.length} disks=${details.cleanedDisks.length} | leftover machines=${details.leftoverMachines.length} disks=${details.leftoverDisks.length}`,
+    );
+    this.name = "ForkPartialFailureError";
+    this.branchErrors = details.branchErrors;
+    this.cleanedMachines = details.cleanedMachines;
+    this.cleanedDisks = details.cleanedDisks;
+    this.leftoverMachines = details.leftoverMachines;
+    this.leftoverDisks = details.leftoverDisks;
+  }
 }
 
 export interface HibernateCycleResult {
@@ -61,14 +97,23 @@ export interface HibernateCycleResult {
   readonly afterWakeHook: HookAuditEntry | null;
 }
 
-function unwrapArrival(arrival: Arrival, action: string): Machine {
+export function unwrapArrival(
+  arrival: Arrival,
+  action: string,
+  expectedPhase?: Phase,
+): Machine {
   if ("arrived" in arrival) {
     return arrival.arrived;
   }
   if ("calledOff" in arrival) {
     throw new Error(`${action} called off (${arrival.doing}): ${arrival.why}`);
   }
-  return arrival.overtaken;
+  if (expectedPhase !== undefined && arrival.overtaken.phase === expectedPhase) {
+    return arrival.overtaken;
+  }
+  throw new Error(
+    `${action} overtaken before completing (current phase: ${arrival.overtaken.phase})`,
+  );
 }
 
 function percentile(values: readonly number[], p: number): number {
@@ -96,17 +141,20 @@ async function fetchHookHistory(
   client: Client,
   machine: Machine,
   serviceName: string,
-): Promise<HookHistoryResponse | null> {
+): Promise<{ history: HookHistoryResponse | null; error: string | null }> {
   if (!hasGuestService(machine, serviceName)) {
-    return null;
+    return { history: null, error: null };
   }
   try {
     const bytes = await client.machine
       .service(machine.id, serviceName)
       .unary(METHOD_HOOK_HISTORY, encodeJson({}));
-    return decodeJson<HookHistoryResponse>(bytes);
-  } catch {
-    return null;
+    return { history: decodeJson<HookHistoryResponse>(bytes), error: null };
+  } catch (error) {
+    return {
+      history: null,
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 
@@ -147,7 +195,7 @@ export class ForkOrchestrator {
       { wait: true },
     );
     const captureMs = Number((performance.now() - start).toFixed(2));
-    const history = await fetchHookHistory(
+    const { history } = await fetchHookHistory(
       client,
       machine,
       this.guestServiceName,
@@ -168,8 +216,9 @@ export class ForkOrchestrator {
       throw new Error("count must be at least 1");
     }
     const serviceName = options.guestServiceName ?? this.guestServiceName;
+    const guestAttached = hasGuestService(source, serviceName);
     const totalStart = performance.now();
-    const sourceHistoryBefore = await fetchHookHistory(
+    const { history: sourceHistoryBefore } = await fetchHookHistory(
       client,
       source,
       serviceName,
@@ -193,6 +242,9 @@ export class ForkOrchestrator {
     const copyDataDisks = options.copyDataDisks ?? true;
     const prefix = options.namePrefix ?? `${source.name ?? source.id}-branch`;
 
+    const createdDisks: DiskId[] = [];
+    const createdMachines: MachineId[] = [];
+
     const branchPromises = Array.from({ length: options.count }, async (_, idx) => {
       const branchStart = performance.now();
       const branchName = `${prefix}-${idx + 1}`;
@@ -201,6 +253,7 @@ export class ForkOrchestrator {
         { name: `${branchName}-boot` },
         { wait: true },
       );
+      createdDisks.push(bootCopy.id);
 
       const devices: Device[] = [
         client.machine.device.net({
@@ -222,6 +275,7 @@ export class ForkOrchestrator {
               { name: `${branchName}-${existing.name}` },
               { wait: true },
             );
+            createdDisks.push(dataCopy.id);
             devices.push(
               client.machine.device.block({
                 name: existing.name,
@@ -255,30 +309,95 @@ export class ForkOrchestrator {
               },
               { wait: true },
             );
-      const machine = unwrapArrival(arrival, `fork ${branchName}`);
+      const machine =
+        "arrived" in arrival
+          ? arrival.arrived
+          : "calledOff" in arrival
+            ? (() => {
+                createdMachines.push(arrival.calledOff.id);
+                throw new Error(
+                  `fork ${branchName} called off (${arrival.doing}): ${arrival.why}`,
+                );
+              })()
+            : (() => {
+                createdMachines.push(arrival.overtaken.id);
+                return unwrapArrival(arrival, `fork ${branchName}`, "running");
+              })();
+      createdMachines.push(machine.id);
       const readyMs = Number((performance.now() - branchStart).toFixed(2));
-      const history = await fetchHookHistory(client, machine, serviceName);
+      const { history, error: hookError } = await fetchHookHistory(
+        client,
+        machine,
+        serviceName,
+      );
       return {
         machine,
         readyMs,
         bootNonce: history?.bootNonce ?? null,
         forkGeneration: history?.forkGeneration ?? null,
         afterForkHook: latestHook(history, "after-start-from-point"),
+        hookError,
       } satisfies ForkBranchResult;
     });
 
-    const branches = await Promise.all(branchPromises);
+    const settled = await Promise.allSettled(branchPromises);
+    const failures = settled.filter(
+      (res): res is PromiseRejectedResult => res.status === "rejected",
+    );
+    if (failures.length > 0) {
+      const cleanedMachines: MachineId[] = [];
+      const leftoverMachines: MachineId[] = [];
+      for (const machineId of createdMachines) {
+        try {
+          await client.machine.stop(machineId, { force: true, wait: true });
+          await client.machine.remove(machineId);
+          cleanedMachines.push(machineId);
+        } catch {
+          leftoverMachines.push(machineId);
+        }
+      }
+      const cleanedDisks: DiskId[] = [];
+      const leftoverDisks: DiskId[] = [];
+      for (const diskId of createdDisks) {
+        try {
+          await client.disk.remove(diskId);
+          cleanedDisks.push(diskId);
+        } catch {
+          leftoverDisks.push(diskId);
+        }
+      }
+      throw new ForkPartialFailureError({
+        branchErrors: failures.map((f) =>
+          f.reason instanceof Error ? f.reason.message : String(f.reason),
+        ),
+        cleanedMachines,
+        cleanedDisks,
+        leftoverMachines,
+        leftoverDisks,
+      });
+    }
+
+    const branches = settled.map(
+      (res) => (res as PromiseFulfilledResult<ForkBranchResult>).value,
+    );
     const latencies = branches.map((b) => b.readyMs);
-    const observedNonces = branches
-      .map((b) => b.bootNonce)
-      .filter((n): n is string => n !== null);
-    const uniqueNonces = new Set(observedNonces);
     const sourceNonce = sourceHistoryBefore?.bootNonce ?? null;
-    const allNoncesDistinct =
-      observedNonces.length === 0
-        ? true
-        : uniqueNonces.size === observedNonces.length &&
-          (sourceNonce === null || !uniqueNonces.has(sourceNonce));
+    let nonceVerification: NonceVerificationStatus;
+    let allNoncesDistinct: boolean;
+
+    if (!guestAttached) {
+      nonceVerification = "skipped-no-guest-service";
+      allNoncesDistinct = true;
+    } else {
+      const allBranchNoncesPresent = branches.every((b) => b.bootNonce !== null);
+      const uniqueNonces = new Set(branches.map((b) => b.bootNonce));
+      const distinctFromEachOther = uniqueNonces.size === branches.length;
+      const distinctFromSource =
+        sourceNonce !== null && !uniqueNonces.has(sourceNonce);
+      allNoncesDistinct =
+        allBranchNoncesPresent && distinctFromEachOther && distinctFromSource;
+      nonceVerification = allNoncesDistinct ? "verified" : "failed";
+    }
 
     return {
       sourceMachineId: source.id,
@@ -290,6 +409,7 @@ export class ForkOrchestrator {
       p99ReadyMs: percentile(latencies, 99),
       totalMs: Number((performance.now() - totalStart).toFixed(2)),
       allNoncesDistinct,
+      nonceVerification,
     };
   }
 
@@ -301,15 +421,15 @@ export class ForkOrchestrator {
     const serviceName = options.guestServiceName ?? this.guestServiceName;
     const hibStart = performance.now();
     const hibArrival = await client.machine.hibernate(machine, { wait: true });
-    unwrapArrival(hibArrival, "hibernate");
+    unwrapArrival(hibArrival, "hibernate", "hibernated");
     const hibernateMs = Number((performance.now() - hibStart).toFixed(2));
 
     const wakeStart = performance.now();
     const wakeArrival = await client.machine.wake(machine, { wait: true });
-    const woke = unwrapArrival(wakeArrival, "wake");
+    const woke = unwrapArrival(wakeArrival, "wake", "running");
     const wakeMs = Number((performance.now() - wakeStart).toFixed(2));
 
-    const history = await fetchHookHistory(client, woke, serviceName);
+    const { history } = await fetchHookHistory(client, woke, serviceName);
     return {
       machineId: woke.id,
       hibernateMs,

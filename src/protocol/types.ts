@@ -15,6 +15,7 @@ export type HookKind =
 export interface GuestConfig {
   readonly quiesceCommand?: string;
   readonly quiesceTimeoutMs?: number;
+  readonly failOpenOnQuiesce?: boolean;
   readonly logPaths?: readonly string[];
   readonly markerPath?: string;
   readonly maxLogLines?: number;

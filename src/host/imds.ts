@@ -152,6 +152,7 @@ export class ImdsTokenAuthority {
   buildIdentityDocument(
     machine: Machine,
     callerIp: string,
+    issuedAtIso?: string,
   ): { document: InstanceIdentityDocument; signature: string } {
     const document: InstanceIdentityDocument = {
       machineId: machine.id,
@@ -164,10 +165,25 @@ export class ImdsTokenAuthority {
       localIpv4: callerIp,
       labels: machine.labels ?? {},
       tags: machine.tags ?? [],
-      issuedAt: new Date(this.now()).toISOString(),
+      issuedAt: issuedAtIso ?? new Date(this.now()).toISOString(),
     };
     const canonical = JSON.stringify(document);
     const signature = b64urlEncode(this.sign(canonical));
     return { document, signature };
+  }
+
+  verifyIdentityDocument(
+    document: InstanceIdentityDocument,
+    signature: string,
+  ): boolean {
+    if (!signature || signature.trim() === "") {
+      return false;
+    }
+    const expectedSig = this.sign(JSON.stringify(document));
+    const providedSig = b64urlDecode(signature.trim());
+    return (
+      providedSig.byteLength === expectedSig.byteLength &&
+      timingSafeEqual(providedSig, expectedSig)
+    );
   }
 }

@@ -93,6 +93,7 @@ function normalizeConfig(raw: Json | GuestConfig | undefined): GuestConfig {
     typeof obj.quiesceTimeoutMs === "number" && obj.quiesceTimeoutMs > 0
       ? Math.min(obj.quiesceTimeoutMs, 60_000)
       : 5_000;
+  const failOpenOnQuiesce = obj.failOpenOnQuiesce === true;
   const logPaths = Array.isArray(obj.logPaths)
     ? obj.logPaths.filter((item): item is string => typeof item === "string")
     : [];
@@ -115,6 +116,7 @@ function normalizeConfig(raw: Json | GuestConfig | undefined): GuestConfig {
   return {
     ...(quiesceCommand !== undefined ? { quiesceCommand } : {}),
     quiesceTimeoutMs,
+    failOpenOnQuiesce,
     logPaths,
     ...(markerPath !== undefined ? { markerPath } : {}),
     maxLogLines,
@@ -266,11 +268,18 @@ export class PulseGuestAgent implements GuestServiceContract {
       const result = await this.performQuiesce("before-capture", true);
       this.lastCaptureAtMs = this.now();
       this.recordHook("before-capture", Math.max(0, this.now() - start), {
+        ok: result.ok,
         synced: result.synced,
         commandRan: result.commandRan,
         commandExitCode: result.commandExitCode,
+        commandOutput: result.commandOutput,
         markerPath: result.markerPath,
       });
+      if (!result.ok && !this.config.failOpenOnQuiesce) {
+        throw new Error(
+          `before-capture quiesce failed (synced=${result.synced}, commandExitCode=${result.commandExitCode})`,
+        );
+      }
       return;
     }
 

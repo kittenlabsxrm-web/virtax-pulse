@@ -120,4 +120,42 @@ describe("PulseGuestAgent", () => {
     assert.match(second, uuidV4);
     assert.notEqual(first, second);
   });
+
+  it("throws on before-capture when quiesceCommand fails unless failOpenOnQuiesce is true", async () => {
+    const failingAgent = new PulseGuestAgent({
+      platform: "linux",
+      runCommand: async (cmd) =>
+        cmd === "sync"
+          ? { exitCode: 0, output: "" }
+          : { exitCode: 42, output: "db locked" },
+    });
+    await failingAgent.init({
+      machine: "mch_quiesce_fail" as MachineId,
+      why: "started",
+      config: { quiesceCommand: "flush_db" },
+    });
+    await assert.rejects(
+      () => failingAgent.hook({ moment: "before-capture" }),
+      /before-capture quiesce failed/,
+    );
+    const recorded = failingAgent.hookHistory().entries.at(-1);
+    assert.equal(recorded?.kind, "before-capture");
+    assert.equal(recorded?.details.ok, false);
+    assert.equal(recorded?.details.commandExitCode, 42);
+
+    const failOpenAgent = new PulseGuestAgent({
+      platform: "linux",
+      runCommand: async (cmd) =>
+        cmd === "sync"
+          ? { exitCode: 0, output: "" }
+          : { exitCode: 1, output: "soft warning" },
+    });
+    await failOpenAgent.init({
+      machine: "mch_quiesce_open" as MachineId,
+      why: "started",
+      config: { quiesceCommand: "flush_db", failOpenOnQuiesce: true },
+    });
+    await failOpenAgent.hook({ moment: "before-capture" });
+    assert.equal(failOpenAgent.hookHistory().entries.at(-1)?.details.ok, false);
+  });
 });

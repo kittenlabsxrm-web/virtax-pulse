@@ -1,6 +1,6 @@
 # virtax-pulse
 
-Production-grade **Host Service**, **Guest Service**, **Prometheus Exporter**, **Control-Plane Metering Ledger**, and **Hook-Verified Fork Orchestrator** built for [Virtax](https://github.com/boxd-sh/virtax).
+Production-focused **Host Service**, **Guest Service**, **Prometheus Exporter**, **Control-Plane Metering Ledger**, and **Hook-Verified Fork Orchestrator** built for [Virtax](https://github.com/boxd-sh/virtax).
 
 Virtax ships the underlying extension contracts (`[[cluster.host_services]]`, `[[cluster.guest_services]]`, `Hosted.WhoIs`, `Hosted.Call`, and lifecycle hooks), with minimal example stubs (`try-who` and `try-echo`). **virtax-pulse** turns those primitives into a complete operational suite:
 
@@ -110,7 +110,16 @@ Live cluster commands read `VIRTAX_API` and `VIRTAX_API_KEY`, matching `vx`.
 
 ## Deploying to a Real Virtax Cluster
 
-See [deploy/gcp-setup.md](deploy/gcp-setup.md) for single-node deployment on a GCP nested-virtualization VM (`ubuntu-2604-lts-amd64`, Kernel 7.0) using [deploy/cluster.single-node.toml](deploy/cluster.single-node.toml), [deploy/Dockerfile.host](deploy/Dockerfile.host), [deploy/Dockerfile.guest](deploy/Dockerfile.guest), and [deploy/grafana-dashboard.json](deploy/grafana-dashboard.json).
+See [deploy/aws-setup.md](deploy/aws-setup.md) (verified on AWS Free Tier `m7i-flex.large`, Ubuntu 26.04.1 LTS, Kernel `7.0.0-1021-aws`) or [deploy/gcp-setup.md](deploy/gcp-setup.md) for single-node deployment using [deploy/cluster.single-node.toml](deploy/cluster.single-node.toml), [deploy/Dockerfile.host](deploy/Dockerfile.host), [deploy/Dockerfile.guest](deploy/Dockerfile.guest), and [deploy/grafana-dashboard.json](deploy/grafana-dashboard.json).
+
+## Security and Failure Semantics
+
+- **Host-only `/metrics` isolation**: Guest microVMs resolved via `Hosted.WhoIs` are denied `GET /metrics` with HTTP 403 so tenants cannot scrape other VMs' telemetry. Set `config.metricsToken` (or `PULSE_METRICS_TOKEN`) to additionally require Bearer authentication. Stale entries whose IP no longer resolves to the same `machine.id` are pruned on scrape.
+- **Deterministic verifiable identity signatures**: Both `/latest/meta-data/identity/document` and `/latest/meta-data/identity/signature` derive `issuedAt` from the IMDSv2 token's `iat` claim, so documents and HMAC signatures fetched across separate HTTP calls always verify together via `verifyIdentityDocument()`.
+- **Fail-closed `before-capture` quiesce**: By default, if `sync` or `quiesceCommand` exits non-zero, `hook("before-capture")` records the failure in hook history and throws instead of silently succeeding (opt out per VM with `failOpenOnQuiesce: true`).
+- **Segmented metering with event deduplication**: `MeteringLedger` accumulates `vcpuMs` and `memoryByteMs` per phase interval so mid-life resizes never rewrite historical bills, ignores duplicate `event.at` sequences, and blocks out-of-order phase regressions.
+- **Partial-failure fork cleanup and strict nonce checks**: If any parallel branch fails in `ForkOrchestrator.fanoutFork()`, created branch VMs and copied disks are cleaned up (best effort) and reported via `ForkPartialFailureError`. `overtaken` arrivals with unexpected phases fail loudly. When the `pulse` guest service is attached, missing or duplicate `bootNonce` values produce `nonceVerification: "failed"` and exit code `1` in the CLI.
+- **Metering stream health**: `virtax-pulse meter` reports `watchHealthy`, returns HTTP `503` on `/healthz`, and exposes `virtax_pulse_meter_watch_healthy 0` if the control-plane event watch stream drops unexpectedly.
 
 ## Benchmarks (Live Nested KVM on AWS)
 

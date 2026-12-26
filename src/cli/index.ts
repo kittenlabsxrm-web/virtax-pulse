@@ -17,7 +17,17 @@ import { MeteringLedger } from "../control/meter.js";
 import { ForkOrchestrator } from "../control/orchestrator.js";
 import { PulseGuestAgent } from "../guest/agent.js";
 import { createHostHttpServer } from "../host/server.js";
-import { PULSE_SERVICE_NAME } from "../protocol/types.js";
+import {
+  decodeJson,
+  encodeJson,
+  METHOD_HOOK_HISTORY,
+  METHOD_SNAPSHOT,
+  METHOD_TAIL_LOGS,
+  PULSE_SERVICE_NAME,
+  type GuestSnapshot,
+  type HookHistoryResponse,
+  type TailLogsResponse,
+} from "../protocol/types.js";
 
 function parseFlag(args: readonly string[], name: string): string | undefined {
   const idx = args.indexOf(name);
@@ -95,7 +105,39 @@ async function cmdStatus(client: Client): Promise<void> {
 
 async function cmdInspect(client: Client, machineRef: string): Promise<void> {
   const machine = await client.machine.get(id.machine(machineRef));
-  console.log(JSON.stringify(machine, null, 2));
+  let guest: {
+    snapshot: GuestSnapshot | null;
+    hooks: HookHistoryResponse | null;
+    logs: TailLogsResponse | null;
+    error: string | null;
+  } | null = null;
+  if (
+    machine.kind === "oci" &&
+    machine.services.some((s) => s.service === PULSE_SERVICE_NAME)
+  ) {
+    try {
+      const ch = client.machine.service(machine.id, PULSE_SERVICE_NAME);
+      const [snapBytes, hooksBytes, logsBytes] = await Promise.all([
+        ch.unary(METHOD_SNAPSHOT, encodeJson({})),
+        ch.unary(METHOD_HOOK_HISTORY, encodeJson({})),
+        ch.unary(METHOD_TAIL_LOGS, encodeJson({ maxLines: 50 })),
+      ]);
+      guest = {
+        snapshot: decodeJson<GuestSnapshot>(snapBytes),
+        hooks: decodeJson<HookHistoryResponse>(hooksBytes),
+        logs: decodeJson<TailLogsResponse>(logsBytes),
+        error: null,
+      };
+    } catch (error) {
+      guest = {
+        snapshot: null,
+        hooks: null,
+        logs: null,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+  console.log(JSON.stringify({ machine, guest }, null, 2));
 }
 
 async function cmdFork(
@@ -120,12 +162,19 @@ async function cmdFork(
     `Forked ${report.branches.length} branches from ${source.id} via point ${report.point.id}`,
   );
   console.log(
-    `captureMs=${report.captureMs} p50ReadyMs=${report.p50ReadyMs} p99ReadyMs=${report.p99ReadyMs} totalMs=${report.totalMs} distinctNonces=${report.allNoncesDistinct}`,
+    `captureMs=${report.captureMs} p50ReadyMs=${report.p50ReadyMs} p99ReadyMs=${report.p99ReadyMs} totalMs=${report.totalMs} distinctNonces=${report.allNoncesDistinct} nonceVerification=${report.nonceVerification}`,
   );
   for (const b of report.branches) {
+    const errSuffix = b.hookError ? ` hookError=${JSON.stringify(b.hookError)}` : "";
     console.log(
-      `  ${b.machine.id} (${b.machine.name ?? "-"}) readyMs=${b.readyMs} gen=${b.forkGeneration ?? "n/a"} nonce=${b.bootNonce ? b.bootNonce.slice(0, 8) : "n/a"}`,
+      `  ${b.machine.id} (${b.machine.name ?? "-"}) readyMs=${b.readyMs} gen=${b.forkGeneration ?? "n/a"} nonce=${b.bootNonce ? b.bootNonce.slice(0, 8) : "n/a"}${errSuffix}`,
     );
+  }
+  if (report.nonceVerification === "failed") {
+    console.error(
+      "ERROR: guest bootNonce uniqueness verification failed across forked branches",
+    );
+    process.exitCode = 1;
   }
 }
 
@@ -144,19 +193,53 @@ async function cmdMeter(client: Client, args: readonly string[]): Promise<void> 
   const ledger = new MeteringLedger();
   await ledger.bootstrap(client);
 
+  let watchHealthy = true;
+  let lastWatchError: string | null = null;
   const ac = new AbortController();
-  const watcher = ledger.watch(client, ac.signal).catch(() => {
-    // Expected when AbortController cancels watch stream on exit.
+  const watcher = ledger.watch(client, ac.signal).catch((error) => {
+    if (ac.signal.aborted) {
+      return;
+    }
+    watchHealthy = false;
+    lastWatchError = error instanceof Error ? error.message : String(error);
+    console.error(`ERROR: metering watch stream failed: ${lastWatchError}`);
   });
 
   const server = createServer((req, res) => {
+    if (req.url === "/healthz") {
+      res.writeHead(watchHealthy ? 200 : 503, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify(
+          {
+            status: watchHealthy ? "ok" : "degraded",
+            watchHealthy,
+            cursor: ledger.cursor,
+            lastWatchError,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
     if (req.url === "/metrics") {
+      const watchMetric = [
+        "# HELP virtax_pulse_meter_watch_healthy Whether the control-plane event watch stream is healthy (1=healthy, 0=failed).",
+        "# TYPE virtax_pulse_meter_watch_healthy gauge",
+        `virtax_pulse_meter_watch_healthy ${watchHealthy ? 1 : 0}`,
+      ].join("\n");
       res.writeHead(200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" });
-      res.end(ledger.toPrometheus());
+      res.end(`${ledger.toPrometheus()}${watchMetric}\n`);
       return;
     }
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(ledger.snapshot(), null, 2));
+    res.end(
+      JSON.stringify(
+        { watchHealthy, lastWatchError, ...ledger.snapshot() },
+        null,
+        2,
+      ),
+    );
   });
 
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));

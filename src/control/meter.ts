@@ -17,6 +17,8 @@ interface MachineLedgerEntry {
   lastUpdatedMs: number;
   removed: boolean;
   phaseMs: Record<Phase, number>;
+  vcpuMs: number;
+  memoryByteMs: number;
   captures: number;
   forks: number;
 }
@@ -88,6 +90,10 @@ export class MeteringLedger {
     const deltaMs = Math.max(0, untilMs - entry.lastUpdatedMs);
     if (deltaMs > 0 && !entry.removed) {
       entry.phaseMs[entry.phase] += deltaMs;
+      if (entry.phase === "running" || entry.phase === "paused") {
+        entry.vcpuMs += deltaMs * entry.cpus;
+        entry.memoryByteMs += deltaMs * entry.memoryBytes;
+      }
     }
     entry.lastUpdatedMs = Math.max(entry.lastUpdatedMs, untilMs);
   }
@@ -98,13 +104,22 @@ export class MeteringLedger {
       machine.labels?.[this.tenantLabelKey] ?? "default";
     const existing = this.machines.get(machine.id);
     if (existing) {
+      if (existing.removed) {
+        return;
+      }
+      if (ts < existing.lastUpdatedMs) {
+        existing.name = machine.name ?? machine.id;
+        existing.tenant = tenant;
+        existing.cpus = machine.cpus;
+        existing.memoryBytes = machine.memory;
+        return;
+      }
       this.accrue(existing, ts);
       existing.name = machine.name ?? machine.id;
       existing.tenant = tenant;
       existing.cpus = machine.cpus;
       existing.memoryBytes = machine.memory;
       existing.phase = machine.phase;
-      existing.removed = false;
       return;
     }
     this.machines.set(machine.id, {
@@ -122,6 +137,8 @@ export class MeteringLedger {
         hibernated: 0,
         stopped: 0,
       },
+      vcpuMs: 0,
+      memoryByteMs: 0,
       captures: 0,
       forks: 0,
     });
@@ -157,6 +174,9 @@ export class MeteringLedger {
   }
 
   applyEvent(event: ClusterEvent): void {
+    if (event.at > 0 && event.at <= this.lastEventSeq) {
+      return;
+    }
     const ts = event.time.getTime();
     if (event.at > this.lastEventSeq) {
       this.lastEventSeq = event.at;
@@ -175,6 +195,8 @@ export class MeteringLedger {
             lastUpdatedMs: ts,
             removed: false,
             phaseMs: { running: 0, paused: 0, hibernated: 0, stopped: 0 },
+            vcpuMs: 0,
+            memoryByteMs: 0,
             captures: 0,
             forks: 0,
           });
@@ -194,10 +216,15 @@ export class MeteringLedger {
             lastUpdatedMs: ts,
             removed: false,
             phaseMs: { running: 0, paused: 0, hibernated: 0, stopped: 0 },
+            vcpuMs: 0,
+            memoryByteMs: 0,
             captures: 0,
             forks: 0,
           };
           this.machines.set(event.machine, entry);
+        }
+        if (entry.removed || ts < entry.lastUpdatedMs) {
+          break;
         }
         this.accrue(entry, ts);
         entry.phase = event.to;
@@ -205,7 +232,7 @@ export class MeteringLedger {
       }
       case "machine-removed": {
         const entry = this.machines.get(event.machine);
-        if (entry) {
+        if (entry && !entry.removed && ts >= entry.lastUpdatedMs) {
           this.accrue(entry, ts);
           entry.removed = true;
         }
@@ -302,9 +329,12 @@ export class MeteringLedger {
       const hibernatedSec = hibernatedMs / 1000;
       const stoppedSec = stoppedMs / 1000;
       const activeSec = runningSec + pausedSec;
+      const extraActiveMs =
+        entry.phase === "running" || entry.phase === "paused" ? extraMs : 0;
       const memoryGib = entry.memoryBytes / GIB;
-      const vcpuSeconds = activeSec * entry.cpus;
-      const memoryGibSeconds = activeSec * memoryGib;
+      const vcpuSeconds = (entry.vcpuMs + extraActiveMs * entry.cpus) / 1000;
+      const memoryGibSeconds =
+        (entry.memoryByteMs + extraActiveMs * entry.memoryBytes) / (1000 * GIB);
       const totalAliveSec = activeSec + hibernatedSec;
       const hibernateSavingsRatio =
         totalAliveSec > 0 ? hibernatedSec / totalAliveSec : 0;
