@@ -2,6 +2,8 @@
 
 Production-focused **Host Service**, **Guest Service**, **Prometheus Exporter**, **Control-Plane Metering Ledger**, and **Hook-Verified Fork Orchestrator** built for [Virtax](https://github.com/boxd-sh/virtax).
 
+**Live KVM Demo Video (1080p, 50s):** [virtax-pulse-demo.mp4](https://github.com/kittenlabsxrm-web/virtax-pulse/releases/download/v0.1.0/virtax-pulse-demo.mp4) ([Release v0.1.0](https://github.com/kittenlabsxrm-web/virtax-pulse/releases/tag/v0.1.0))
+
 Virtax ships the underlying extension contracts (`[[cluster.host_services]]`, `[[cluster.guest_services]]`, `Hosted.WhoIs`, `Hosted.Call`, and lifecycle hooks), with minimal example stubs (`try-who` and `try-echo`). **virtax-pulse** turns those primitives into a complete operational suite:
 
 1. **Host Service (`pulse-imds` @ `169.254.169.254`)**:
