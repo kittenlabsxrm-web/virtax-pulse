@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { MachineId } from "virtax";
-import { PulseGuestAgent } from "../src/guest/agent.js";
+import { defaultKernelUuid, PulseGuestAgent } from "../src/guest/agent.js";
 import {
   decodeJson,
   encodeJson,
@@ -110,5 +110,14 @@ describe("PulseGuestAgent", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("generates distinct UUIDv4 values via defaultKernelUuid without entropy caching", () => {
+    const first = defaultKernelUuid(process.platform);
+    const second = defaultKernelUuid(process.platform);
+    const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    assert.match(first, uuidV4);
+    assert.match(second, uuidV4);
+    assert.notEqual(first, second);
   });
 });

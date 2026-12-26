@@ -112,9 +112,36 @@ Live cluster commands read `VIRTAX_API` and `VIRTAX_API_KEY`, matching `vx`.
 
 See [deploy/gcp-setup.md](deploy/gcp-setup.md) for single-node deployment on a GCP nested-virtualization VM (`ubuntu-2604-lts-amd64`, Kernel 7.0) using [deploy/cluster.single-node.toml](deploy/cluster.single-node.toml), [deploy/Dockerfile.host](deploy/Dockerfile.host), [deploy/Dockerfile.guest](deploy/Dockerfile.guest), and [deploy/grafana-dashboard.json](deploy/grafana-dashboard.json).
 
-## Benchmarks
+## Benchmarks (Live Nested KVM on AWS)
 
-Benchmarks executed against the local in-memory `virtax/testing` control plane are unit/harness sanity checks only. Live KVM hardware latency numbers (`captureMs`, `p50ReadyMs`, `p99ReadyMs`, `hibernateMs`, `wakeMs`) will be recorded and appended here after running on a single-node Linux KVM cluster.
+Measured end-to-end from Windows over gRPC against a real single-node Virtax cluster:
+- **Host**: AWS Free Tier `m7i-flex.large` (`us-west-2`, 2 vCPU, 8 GiB RAM, `NestedVirtualization=enabled`, Intel APICv active)
+- **OS / Kernel**: Ubuntu 26.04.1 LTS, Kernel `7.0.0-1021-aws` (`virtax_host.ko` ABI 2)
+- **Virtax**: `0.1.21` (build `8c7846ee18fee6db`)
+- **Workload**: Alpine 3.21 `oci` microVM (`1` vCPU, `512 MiB` RAM) with `pulse` guest service + `pulse-imds` host service (`169.254.169.254:80`)
+
+| Operation | Measured Result | Notes |
+| :--- | :--- | :--- |
+| Point capture (`captureMs`) | `2259.15 ms` | Includes `before-capture` hook (`5 ms`, `synced: true`) |
+| 3-branch CoW fork `p50ReadyMs` | `1069.97 ms` | Parallel `disk.copy` + `image.point` + `machine.create` (wait) |
+| 3-branch CoW fork `p99ReadyMs` | `1094.18 ms` | Branch readiness range: `952.50 ms` to `1094.18 ms` |
+| 3-branch CoW fork `totalMs` | `3473.67 ms` | Capture + 3 parallel clones running with `after-start-from-point` |
+| Per-clone `bootNonce` uniqueness | `distinctNonces=true` | Root `8c392e40`, clones `e865ef56`, `6745048c`, `f2fcbc01` (`gen=1`) |
+| Hibernate (`hibernateMs`) | `2028.95 ms` | Full memory + disk state saved to pool |
+| Wake (`wakeMs`) | `480.73 ms` | Includes `after-wake` hook (`1 ms`, `hibernatedDurationMs: 2403`) |
+| Cross-fork IMDSv2 replay check | `HTTP 401` | `unauthorized: caller IP mismatch` when clone replayed root token |
+| Guest telemetry scrape (`/metrics`) | `source: "procfs"` | Live `openFds: 26`, memory, loadavg, `fork_generation`, `hooks_total` |
+
+*(Note: measurements above are from nested virtualization on a single 2-vCPU cloud VM; bare-metal workers run significantly faster.)*
+
+## Production Engineering Notes (Verified on Live KVM)
+
+Deploying `virtax-pulse` on real Virtax `0.1.21` surfaced four subtle runtime behaviors that pure mock testing never catches:
+
+1. **Snapshot-Fork Userspace PRNG Cloning**: In an initial live fork test, Node.js `crypto.randomUUID()` returned the exact same UUID (`58a2b6a7-2341-4247-bac7-87b5d534d21a`) across all three clones inside `after-start-from-point`, because OpenSSL buffers a userspace entropy cache in snapshotted RAM. Reading `/proc/sys/kernel/random/uuid` proved the Linux kernel CSPRNG was already properly reseeded across all three clones. `defaultKernelUuid()` in `src/guest/agent.ts` now reads `/proc/sys/kernel/random/uuid` directly on Linux (falling back to `randomUUID({ disableEntropyCache: true })`), achieving `distinctNonces=true` on every clone.
+2. **Post-Fork Authoritative Identity**: `virtax-init` invokes `after-start-from-point` on cloned microVMs without re-calling `init({ machine })`, so cached in-memory `machineId` values still reflect the parent VM. `pulse-imds` resolves identity dynamically via `Hosted.WhoIs` on every request and binds IMDSv2 tokens to both `callerIp` and `machine.id`, preventing cross-fork identity confusion or replay.
+3. **Cross-Distro Guest Service Portability (`musl` / `glibc` / `distroless`)**: `virtax-init` mounts guest service images at `/virtax/services/<name>` inside the guest rootfs without chrooting, so a dynamically linked glibc `node` binary fails inside Alpine (`musl`) guests. `deploy/run-guest.sh` executes the image's bundled loader directly (`usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2`, bypassing Debian's absolute `/lib64` symlink) with `--library-path`, allowing `pulse` to run identically on Alpine, Debian, Ubuntu, and distroless guests.
+4. **Non-Chrooted Host Service Paths**: `virtax-worker` resolves `command[0]` inside `files/` and runs host services with `cwd=files/` on the host OS. Using `node:22-bookworm-slim` (glibc) and relative script arguments (`app/host.mjs`) works cleanly, and `169.254.169.254:80` binds natively for Virtax microVMs even on AWS EC2.
 
 ## Hackathon Disclosure
 

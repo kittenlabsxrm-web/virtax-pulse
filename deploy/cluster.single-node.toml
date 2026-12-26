@@ -30,14 +30,15 @@ blocks = ["REPLACE_WITH_VM_INTERNAL_IP/32"]
 name = "pulse-imds"
 at = "169.254.169.254"
 image = "ghcr.io/kittenlabsxrm-web/virtax-pulse-host:0.1.0"
-command = ["node", "/app/host.mjs"]
+command = ["/usr/local/bin/node", "app/host.mjs"]
 config = { tokenSecret = "REPLACE_WITH_32_BYTE_RANDOM_SECRET" }
 
 # Guest service: lifecycle hooks and procfs telemetry agent inside oci microVMs.
+# run-guest.sh uses the image's bundled glibc loader so it works on Alpine, Debian, and scratch guests.
 [[cluster.guest_services]]
 name = "pulse"
 image = "ghcr.io/kittenlabsxrm-web/virtax-pulse-guest:0.1.0"
-command = ["node", "/app/guest.mjs"]
+command = ["app/run-guest.sh"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]
 keeps = "/var/lib/pulse"
 

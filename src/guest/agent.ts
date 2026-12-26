@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { GuestServiceContract, Hook, Json, MachineId } from "virtax";
 import {
@@ -122,6 +122,20 @@ function normalizeConfig(raw: Json | GuestConfig | undefined): GuestConfig {
   };
 }
 
+export function defaultKernelUuid(platform: NodeJS.Platform): string {
+  if (platform === "linux") {
+    try {
+      const value = readFileSync("/proc/sys/kernel/random/uuid", "utf8").trim();
+      if (value.length > 0) {
+        return value;
+      }
+    } catch {
+      // Fall back to uncached randomUUID if procfs random uuid is unavailable.
+    }
+  }
+  return randomUUID({ disableEntropyCache: true });
+}
+
 export class PulseGuestAgent implements GuestServiceContract {
   private machineId: string;
   private config: GuestConfig;
@@ -142,9 +156,9 @@ export class PulseGuestAgent implements GuestServiceContract {
 
   constructor(options: PulseGuestAgentOptions = {}) {
     this.now = options.now ?? (() => Date.now());
-    this.uuid = options.uuid ?? randomUUID;
-    this.runCommand = options.runCommand ?? defaultRunCommand;
     this.platform = options.platform ?? process.platform;
+    this.uuid = options.uuid ?? (() => defaultKernelUuid(this.platform));
+    this.runCommand = options.runCommand ?? defaultRunCommand;
     this.sampleSystem =
       options.sampleSystem ?? (() => readSystemSample(this.platform));
     this.maxHistory = options.maxHistory ?? 200;
