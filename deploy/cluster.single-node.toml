@@ -1,0 +1,59 @@
+# Single-node Virtax cluster configuration with virtax-pulse Host and Guest services.
+# Replace REPLACE_WITH_VM_INTERNAL_IP, REPLACE_WITH_SSH_USER, REPLACE_WITH_SSH_HOST,
+# and container image references before running:
+#   virtax-install up deploy/cluster.single-node.toml --dry-run
+#   virtax-install up deploy/cluster.single-node.toml
+
+[release]
+url = "https://storage.googleapis.com/virtax-releases"
+version = "latest"
+
+[cluster]
+ssh = "REPLACE_WITH_SSH_USER@REPLACE_WITH_SSH_HOST"
+at = "REPLACE_WITH_VM_INTERNAL_IP"
+name_servers = ["1.1.1.1", "8.8.8.8"]
+
+[[cluster.ranges]]
+name = "ports"
+use = "ports"
+blocks = ["REPLACE_WITH_VM_INTERNAL_IP/32"]
+only = [{ from = 30000, to = 32767 }]
+
+[[cluster.ranges]]
+name = "hosts"
+use = "hosts"
+blocks = ["REPLACE_WITH_VM_INTERNAL_IP/32"]
+
+# Host service: IMDSv2 metadata server + guest proxy + Prometheus /metrics exporter.
+# Runs once per worker and identifies callers by source IP via Hosted.WhoIs.
+[[cluster.host_services]]
+name = "pulse-imds"
+at = "169.254.169.254"
+image = "ghcr.io/kittenlabsxrm-web/virtax-pulse-host:0.1.0"
+command = ["node", "/app/host.mjs"]
+config = { tokenSecret = "REPLACE_WITH_32_BYTE_RANDOM_SECRET" }
+
+# Guest service: lifecycle hooks and procfs telemetry agent inside oci microVMs.
+[[cluster.guest_services]]
+name = "pulse"
+image = "ghcr.io/kittenlabsxrm-web/virtax-pulse-guest:0.1.0"
+command = ["node", "/app/guest.mjs"]
+hooks = ["before-capture", "after-start-from-point", "after-wake"]
+keeps = "/var/lib/pulse"
+
+[cluster.worker]
+outside = "ens4"
+
+[[control]]
+name = "ctl-0"
+
+[[worker]]
+name = "worker-0"
+
+[worker.storage.pools.local]
+file = "/var/lib/virtax/pool.img"
+size = "40GiB"
+
+[[ingress]]
+name = "ingress-0"
+addresses = ["REPLACE_WITH_VM_INTERNAL_IP"]

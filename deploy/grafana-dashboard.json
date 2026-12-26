@@ -1,0 +1,90 @@
+{
+  "title": "Virtax Pulse Observability & Metering",
+  "uid": "virtax-pulse-main",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "tags": ["virtax", "microvm", "imds", "metering"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "IMDSv2 Request & Auth Failure Rate",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "rate(virtax_pulse_imds_requests_total[1m])",
+          "legendFormat": "requests/s"
+        },
+        {
+          "expr": "rate(virtax_pulse_imds_tokens_issued_total[1m])",
+          "legendFormat": "tokens/s"
+        },
+        {
+          "expr": "rate(virtax_pulse_imds_auth_failures_total[1m])",
+          "legendFormat": "auth failures/s"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Guest Memory Used (Bytes)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "virtax_guest_memory_used_bytes",
+          "legendFormat": "{{machine_name}} ({{worker}})"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Guest Fork Generation & Lifecycle Hooks",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "expr": "virtax_guest_fork_generation",
+          "legendFormat": "fork_gen {{machine_name}}"
+        },
+        {
+          "expr": "virtax_guest_hooks_total",
+          "legendFormat": "hooks {{machine_name}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Cumulative vCPU-seconds & Memory GiB-seconds",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "expr": "virtax_meter_vcpu_seconds_total",
+          "legendFormat": "vCPU-s {{machine_name}}"
+        },
+        {
+          "expr": "virtax_meter_memory_gib_seconds_total",
+          "legendFormat": "GiB-s {{machine_name}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Machine Phase Time (Seconds)",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 16 },
+      "targets": [
+        {
+          "expr": "virtax_meter_phase_seconds_total",
+          "legendFormat": "{{machine_name}} [{{phase}}]"
+        }
+      ]
+    }
+  ]
+}

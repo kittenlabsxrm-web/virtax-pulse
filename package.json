@@ -1,0 +1,27 @@
+{
+  "name": "virtax-pulse",
+  "version": "0.1.0",
+  "description": "Production-grade Host IMDSv2 service, Guest lifecycle hook agent, Prometheus exporter, metering ledger, and fork orchestrator for Virtax.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "virtax-pulse": "./dist/src/cli/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "bundle": "node scripts/bundle.mjs",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "demo": "npm run build && node dist/src/cli/index.js demo-local"
+  },
+  "dependencies": {
+    "virtax": "^0.1.21"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0"
+  },
+  "license": "Apache-2.0"
+}
